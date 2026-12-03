@@ -176,6 +176,12 @@ def apply_stop_gates(
         )
 
     _verify_nudge = _verify_on_stop_nudge(agent)
+    if not _verify_nudge:
+        try:
+            from agent.autonomy_guards import build_verify_before_finish_nudge
+            _verify_nudge = build_verify_before_finish_nudge(agent)
+        except Exception:
+            logger.debug("autonomy verify-before-finish check failed", exc_info=True)
     if _verify_nudge:
         agent._verification_stop_nudges = getattr(agent, "_verification_stop_nudges", 0) + 1
         final_msg["finish_reason"] = "verification_required"

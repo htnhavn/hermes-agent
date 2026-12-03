@@ -1,0 +1,114 @@
+"""Unit tests for the 3 surgical autonomy guards (cost cap, verify-before-finish, deep escalation)."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+from agent.autonomy_guards import (
+    build_verify_before_finish_nudge,
+    check_turn_cost_cap,
+    init_turn_guard,
+    observe_tool_round,
+)
+
+
+def _tc(tc_id: str, name: str, args: dict):
+    return SimpleNamespace(id=tc_id, function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+
+def _base_config():
+    return {
+        "autonomy_guards": {
+            "enabled": True,
+            "max_turn_cost_usd": 0.10,
+            "max_deep_child_cost_usd": 0.04,
+            "auto_escalate_after_failures": 2,
+            "max_deep_escalations_per_turn": 1,
+            "verify_before_finish": True,
+        },
+        "delegation": {
+            "backend": "model_map",
+            "backends": {
+                "model_map": {
+                    "default": "fast",
+                    "options": [
+                        {"name": "fast", "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017"},
+                        {"name": "deep", "model": "zai-org/GLM-5.3"},
+                    ],
+                }
+            },
+        },
+    }
+
+
+def test_hard_cost_cap_halts_parent_and_deep_child():
+    agent = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.50)
+    init_turn_guard(agent, config=_base_config())
+    assert check_turn_cost_cap(agent) is None
+
+    agent.session_estimated_cost_usd = 0.59
+    assert check_turn_cost_cap(agent) is None
+
+    agent.session_estimated_cost_usd = 0.61
+    halt = check_turn_cost_cap(agent)
+    assert halt is not None and "0.1000" in halt
+
+    # Deep child uses stricter cap ($0.04)
+    child = SimpleNamespace(model="zai-org/GLM-5.3", session_estimated_cost_usd=0.0, is_subagent=True)
+    init_turn_guard(child, config=_base_config())
+    child.session_estimated_cost_usd = 0.045
+    child_halt = check_turn_cost_cap(child)
+    assert child_halt is not None and "0.0400" in child_halt
+
+
+def test_verify_before_finish_blocks_unverified_code_edit_and_clears_after_pass():
+    agent = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
+    init_turn_guard(agent, config=_base_config())
+
+    # No code edits yet -> allowed
+    assert build_verify_before_finish_nudge(agent) is None
+
+    # Markdown edit only -> allowed
+    msgs_md = [{"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+    observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("c1", "write_file", {"path": "README.md"})]), msgs_md)
+    assert build_verify_before_finish_nudge(agent) is None
+
+    # Code edit without verify -> blocked once
+    msgs_code = [{"role": "tool", "tool_call_id": "c2", "content": "ok"}]
+    observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("c2", "patch", {"path": "src/combat.js"})]), msgs_code)
+    nudge = build_verify_before_finish_nudge(agent)
+    assert nudge is not None and "src/combat.js" in nudge
+    # Bounded to max_verify_nudges=1
+    assert build_verify_before_finish_nudge(agent) is None
+
+    # Fresh passing test clears the gate
+    init_turn_guard(agent, config=_base_config())
+    observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("c3", "write_file", {"path": "src/app.py"})]), [{"role": "tool", "tool_call_id": "c3", "content": "ok"}])
+    observe_tool_round(
+        agent,
+        SimpleNamespace(tool_calls=[_tc("c4", "terminal", {"command": "pytest tests/test_app.py"})]),
+        [{"role": "tool", "tool_call_id": "c4", "content": json.dumps({"exit_code": 0, "output": "3 passed"})}],
+    )
+    assert build_verify_before_finish_nudge(agent) is None
+
+
+def test_auto_escalate_deep_triggers_once_after_two_consecutive_verify_failures():
+    agent = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
+    init_turn_guard(agent, config=_base_config())
+
+    # 1st failure -> no escalation yet
+    m1 = [{"role": "tool", "tool_call_id": "t1", "content": json.dumps({"exit_code": 1, "output": "FAIL"})}]
+    h1 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("t1", "terminal", {"command": "node --test test/a.test.js"})]), m1)
+    assert h1 is None
+
+    # 2nd consecutive failure (even masked exit 0 with fail count) -> escalates once to route `deep`
+    m2 = [{"role": "tool", "tool_call_id": "t2", "content": json.dumps({"exit_code": 0, "output": "✖ test failed\nℹ fail 1"})}]
+    h2 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("t2", "terminal", {"command": "node --test test/a.test.js | tail -5"})]), m2)
+    assert h2 is not None and "route `deep`" in h2
+    assert "route `deep`" in m2[0]["content"]
+
+    # 3rd failure -> capped at 1 escalation per turn
+    m3 = [{"role": "tool", "tool_call_id": "t3", "content": json.dumps({"exit_code": 1, "output": "FAIL"})}]
+    h3 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("t3", "terminal", {"command": "node --test test/a.test.js"})]), m3)
+    assert h3 is None

@@ -1747,6 +1747,8 @@ def _run_conversation_turn(
     agent._ephemeral_reasoning_off = False
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
+    from agent.autonomy_guards import check_turn_cost_cap, init_turn_guard
+    init_turn_guard(agent)
 
     s = _LoopState(
         system_message=system_message, moa_config=moa_config,
@@ -1763,6 +1765,11 @@ def _run_conversation_turn(
         (s.api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call
     ):
         if _run_phase(begin_iteration, agent, s).action == "break":
+            break
+        if (_cost_halt := check_turn_cost_cap(agent)) is not None:
+            s.final_response = _cost_halt
+            s._turn_exit_reason = "autonomy_cost_cap"
+            append_message(s.messages, {"role": "assistant", "content": _cost_halt})
             break
         _run_phase(prepare_iteration, agent, s)
         _run_phase(route_change_offload, agent, s)

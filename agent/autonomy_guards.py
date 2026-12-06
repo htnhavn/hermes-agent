@@ -38,6 +38,18 @@ _MASKED_FAIL_RE = re.compile(
     r"(?:^\s*[✖✗]\s+|\bFAIL(?:ED)?\b|\bfail\s+[1-9]\d*\b|AssertionError|Traceback \(most recent call last\)|SyntaxError:)",
     re.MULTILINE,
 )
+_READ_ONLY_INSPECT_CMD_RE = re.compile(
+    r"^\s*(?:grep|egrep|fgrep|rg|ag|git\s+(?:log|diff|show|status|grep)|cat|head|tail|sed\s+-n|awk|find|ls|wc)\b",
+    re.IGNORECASE,
+)
+_TOOL_SOFT_FAIL_RE = re.compile(
+    r"(?:Traceback \(most recent call last\):|Timeout\s+\d+ms\s+exceeded|Command timed out|\[Command interrupted\]|Edit approval denied|AssertionError|SyntaxError:)",
+    re.IGNORECASE,
+)
+_FAILURE_TRACKED_TOOLS = frozenset({
+    "terminal", "execute_code", "patch", "write_file", "apply_patch",
+    "browser_exec", "browser_navigate", "browser_click", "browser_type",
+})
 
 
 @dataclass
@@ -47,6 +59,7 @@ class TurnAutonomyGuard:
     max_deep_child_cost_usd: float = 0.06
     auto_escalate_after_failures: int = 2
     max_deep_escalations_per_turn: int = 1
+    max_steps_before_checkin: int = 20
     verify_before_finish: bool = True
     max_verify_nudges: int = 1
     has_deep_route: bool = False
@@ -57,7 +70,9 @@ class TurnAutonomyGuard:
     last_verify_pass_step: int = -1
     mutated_code_paths: list[str] = field(default_factory=list)
     consecutive_verify_failures: int = 0
+    consecutive_tool_failures: int = 0
     deep_escalations_used: int = 0
+    step_checkin_nudges_used: int = 0
     verify_nudges_used: int = 0
     cost_cap_hit: bool = False
 
@@ -104,6 +119,7 @@ def init_turn_guard(agent: Any, config: Optional[dict[str, Any]] = None) -> Turn
     max_deep = float(section.get("max_deep_child_cost_usd", 0.06) or 0.0)
     escalate_after = max(1, int(section.get("auto_escalate_after_failures", 2) or 2))
     max_esc = max(0, int(section.get("max_deep_escalations_per_turn", 1)))
+    max_steps = max(0, int(section.get("max_steps_before_checkin", 20) if section.get("max_steps_before_checkin") is not None else 20))
     verify_finish = bool(section.get("verify_before_finish", True))
 
     start_cost = float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0)
@@ -113,6 +129,7 @@ def init_turn_guard(agent: Any, config: Optional[dict[str, Any]] = None) -> Turn
         max_deep_child_cost_usd=max(0.0, max_deep),
         auto_escalate_after_failures=escalate_after,
         max_deep_escalations_per_turn=max_esc,
+        max_steps_before_checkin=max_steps,
         verify_before_finish=verify_finish,
         has_deep_route=_has_model_map_deep_route(cfg),
         start_cost_usd=start_cost,
@@ -186,10 +203,47 @@ def _is_code_path(raw_path: str) -> bool:
     return bool(_CODE_EXT_RE.search(Path(p).name))
 
 
+def _is_generic_tool_failure(name: str, args: dict[str, Any], tcontent: str) -> bool:
+    if name not in _FAILURE_TRACKED_TOOLS or not tcontent:
+        return False
+    parsed: Optional[dict[str, Any]] = None
+    try:
+        obj = json.loads(tcontent)
+        if isinstance(obj, dict):
+            parsed = obj
+    except Exception:
+        parsed = None
+
+    if name == "terminal":
+        cmd = str(args.get("command") or "")
+        exit_code = _extract_terminal_exit_code(tcontent)
+        if exit_code is not None and exit_code != 0:
+            return True
+        if not _READ_ONLY_INSPECT_CMD_RE.search(cmd) and _TOOL_SOFT_FAIL_RE.search(tcontent):
+            return True
+        return False
+
+    if name == "execute_code":
+        if parsed is not None:
+            if str(parsed.get("status") or "").lower() == "error":
+                return True
+            if parsed.get("exit_code") not in (None, 0):
+                return True
+        return bool(_TOOL_SOFT_FAIL_RE.search(tcontent))
+
+    if parsed is not None:
+        if parsed.get("success") is False:
+            return True
+        err = parsed.get("error")
+        if isinstance(err, str) and err.strip():
+            return True
+    return bool(_TOOL_SOFT_FAIL_RE.search(tcontent))
+
+
 def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[str, Any]]) -> Optional[str]:
     """Update mutation/verify/failure counters after a tool round.
 
-    When consecutive verify/test failures hit the threshold and route `deep` is configured,
+    When consecutive verify/tool failures hit the threshold and route `deep` is configured,
     appends a concise 1-shot escalation hint onto the last tool result (preserving role
     alternation and KV-cache stability) and returns the injected hint string.
     """
@@ -211,6 +265,8 @@ def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[s
     last_tool_msg: Optional[dict[str, Any]] = None
     saw_verify_fail = False
     saw_verify_pass = False
+    saw_any_tool_fail = False
+    saw_any_tracked_tool = False
 
     for tc in tool_calls:
         fn = getattr(tc, "function", None)
@@ -221,6 +277,11 @@ def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[s
         if tmsg is not None:
             last_tool_msg = tmsg
         tcontent = str(tmsg.get("content", "") if isinstance(tmsg, dict) else "")
+
+        if name in _FAILURE_TRACKED_TOOLS:
+            saw_any_tracked_tool = True
+            if _is_generic_tool_failure(name, args, tcontent):
+                saw_any_tool_fail = True
 
         if name in _MUTATION_TOOLS:
             target = str(args.get("path") or args.get("file_path") or "")
@@ -250,26 +311,60 @@ def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[s
     elif saw_verify_fail:
         guard.consecutive_verify_failures += 1
 
-    # Mod 3: Auto-escalate to route `deep` (GLM-5.3) after N consecutive verify failures
+    if saw_any_tool_fail or saw_verify_fail:
+        guard.consecutive_tool_failures += 1
+    elif saw_any_tracked_tool:
+        guard.consecutive_tool_failures = 0
+
     is_child = bool(getattr(agent, "is_subagent", False) or getattr(agent, "_is_delegated_child", False))
+    is_flagship = _is_deep_flagship_model(str(getattr(agent, "model", "") or ""))
+    failure_streak = max(guard.consecutive_verify_failures, guard.consecutive_tool_failures)
+
+    # Mod 3: Auto-escalate to route `deep` (GLM-5.3) after N consecutive verify OR tool failures
     if (
         not is_child
+        and not is_flagship
         and guard.has_deep_route
-        and guard.consecutive_verify_failures >= guard.auto_escalate_after_failures
+        and failure_streak >= guard.auto_escalate_after_failures
         and guard.deep_escalations_used < guard.max_deep_escalations_per_turn
-        and not _is_deep_flagship_model(str(getattr(agent, "model", "") or ""))
     ):
         guard.deep_escalations_used += 1
+        kind = "Verification/tests" if guard.consecutive_verify_failures >= guard.auto_escalate_after_failures else "Tool execution"
         hint = (
             "\n\n[AUTONOMY GUARD — SENIOR ESCALATION]\n"
-            f"Verification/tests failed {guard.consecutive_verify_failures} times consecutively. "
+            f"{kind} failed {failure_streak} times consecutively. "
             "Stop blind retries: call `delegate_task` ONCE with route `deep` (GLM-5.3) for a concise "
-            "1-shot root-cause diagnosis & fix plan (pass the exact failing test output and touched file paths), "
-            "then apply the fix yourself and re-verify."
+            "1-shot root-cause diagnosis & fix plan (pass the exact failing output and touched file paths), "
+            "then apply the fix yourself and re-verify. If blocked by missing user input/access, stop and ask the user."
         )
         if isinstance(last_tool_msg, dict) and isinstance(last_tool_msg.get("content"), str):
             last_tool_msg["content"] = last_tool_msg["content"] + hint
-        logger.info("Autonomy guard issued 1-shot `deep` escalation hint (failures=%d)", guard.consecutive_verify_failures)
+        logger.info("Autonomy guard issued 1-shot `deep` escalation hint (kind=%s, failures=%d)", kind, failure_streak)
+        return hint
+
+    # Mod 4: Step-budget check-in so a fast worker cannot spin 40+ tool rounds blindly
+    if (
+        not is_child
+        and not is_flagship
+        and guard.max_steps_before_checkin > 0
+        and guard.step_index >= guard.max_steps_before_checkin
+        and guard.step_checkin_nudges_used == 0
+    ):
+        guard.step_checkin_nudges_used += 1
+        extra = (
+            " or call `delegate_task` ONCE with route `deep` (GLM-5.3) for a concise unblock plan"
+            if guard.has_deep_route and guard.deep_escalations_used < guard.max_deep_escalations_per_turn
+            else ""
+        )
+        hint = (
+            "\n\n[AUTONOMY GUARD — STEP CHECK-IN]\n"
+            f"You have run {guard.step_index} tool rounds in this single turn. "
+            "Pause and check against the user's original request: do NOT keep writing one-off scripts or looping. "
+            f"Either wrap up and verify the real deliverable now, stop and ask the user 1 concrete question{extra}."
+        )
+        if isinstance(last_tool_msg, dict) and isinstance(last_tool_msg.get("content"), str):
+            last_tool_msg["content"] = last_tool_msg["content"] + hint
+        logger.info("Autonomy guard issued step check-in hint (step=%d)", guard.step_index)
         return hint
 
     return None

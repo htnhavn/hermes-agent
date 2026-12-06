@@ -1410,6 +1410,9 @@ DEFAULT_CONFIG = {
         "auto_load": [],
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
+        # Tool-call iterations between automatic skill-review forks (0 = never). Each fork replays
+        # the conversation (~30K+ tokens); raise it on long tool-heavy sessions to cut review cost.
+        "creation_nudge_interval": 10,
         # Pre-execute !`cmd` snippets in SKILL.md, inlining stdout (dates, git state...). Off:
         # host-unapproved skill-author code; community hub installs never auto-execute (#63307).
         "inline_shell": False,

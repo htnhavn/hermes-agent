@@ -112,3 +112,43 @@ def test_auto_escalate_deep_triggers_once_after_two_consecutive_verify_failures(
     m3 = [{"role": "tool", "tool_call_id": "t3", "content": json.dumps({"exit_code": 1, "output": "FAIL"})}]
     h3 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("t3", "terminal", {"command": "node --test test/a.test.js"})]), m3)
     assert h3 is None
+
+
+def test_auto_escalate_deep_triggers_on_generic_tool_and_soft_failures():
+    agent = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
+    init_turn_guard(agent, config=_base_config())
+
+    # 1st failure: Playwright timeout with exit_code 0 (soft fail)
+    m1 = [{"role": "tool", "tool_call_id": "p1", "content": json.dumps({"exit_code": 0, "output": "Page.click: Timeout 5000ms exceeded."})}]
+    assert observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("p1", "terminal", {"command": "python run.py"})]), m1) is None
+
+    # 2nd failure: execute_code status=error -> triggers escalation to route `deep` (GLM-5.3)
+    m2 = [{"role": "tool", "tool_call_id": "p2", "content": json.dumps({"status": "error", "output": "Traceback (most recent call last):\nKeyError: 'x'"})}]
+    h2 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("p2", "execute_code", {"code": "1/0"})]), m2)
+    assert h2 is not None and "route `deep`" in h2 and "GLM-5.3" in h2
+
+    # Read-only grep mentioning Traceback must NOT count as a failure
+    agent2 = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
+    init_turn_guard(agent2, config=_base_config())
+    for i in range(3):
+        mg = [{"role": "tool", "tool_call_id": f"g{i}", "content": json.dumps({"exit_code": 0, "output": "a.py:12: Traceback (most recent call last):"})}]
+        assert observe_tool_round(agent2, SimpleNamespace(tool_calls=[_tc(f"g{i}", "terminal", {"command": "grep -rn Traceback ."})]), mg) is None
+
+
+def test_step_budget_checkin_nudges_once_for_fast_model():
+    cfg = _base_config()
+    cfg["autonomy_guards"]["max_steps_before_checkin"] = 3
+    agent = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
+    init_turn_guard(agent, config=cfg)
+
+    for i in range(1, 3):
+        m = [{"role": "tool", "tool_call_id": f"s{i}", "content": json.dumps({"exit_code": 0, "output": "ok"})}]
+        assert observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc(f"s{i}", "terminal", {"command": "echo hi"})]), m) is None
+
+    m3 = [{"role": "tool", "tool_call_id": "s3", "content": json.dumps({"exit_code": 0, "output": "ok"})}]
+    h3 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("s3", "terminal", {"command": "echo hi"})]), m3)
+    assert h3 is not None and "STEP CHECK-IN" in h3
+
+    # Only nudges once
+    m4 = [{"role": "tool", "tool_call_id": "s4", "content": json.dumps({"exit_code": 0, "output": "ok"})}]
+    assert observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("s4", "terminal", {"command": "echo hi"})]), m4) is None

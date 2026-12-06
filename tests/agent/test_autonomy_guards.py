@@ -102,11 +102,11 @@ def test_auto_escalate_deep_triggers_once_after_two_consecutive_verify_failures(
     h1 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("t1", "terminal", {"command": "node --test test/a.test.js"})]), m1)
     assert h1 is None
 
-    # 2nd consecutive failure (even masked exit 0 with fail count) -> escalates once to route `deep`
+    # 2nd consecutive failure (even masked exit 0 with fail count) -> escalates once to option `deep`
     m2 = [{"role": "tool", "tool_call_id": "t2", "content": json.dumps({"exit_code": 0, "output": "✖ test failed\nℹ fail 1"})}]
     h2 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("t2", "terminal", {"command": "node --test test/a.test.js | tail -5"})]), m2)
-    assert h2 is not None and "route `deep`" in h2
-    assert "route `deep`" in m2[0]["content"]
+    assert h2 is not None and 'option: "deep"' in h2
+    assert 'option: "deep"' in m2[0]["content"]
 
     # 3rd failure -> capped at 1 escalation per turn
     m3 = [{"role": "tool", "tool_call_id": "t3", "content": json.dumps({"exit_code": 1, "output": "FAIL"})}]
@@ -122,10 +122,10 @@ def test_auto_escalate_deep_triggers_on_generic_tool_and_soft_failures():
     m1 = [{"role": "tool", "tool_call_id": "p1", "content": json.dumps({"exit_code": 0, "output": "Page.click: Timeout 5000ms exceeded."})}]
     assert observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("p1", "terminal", {"command": "python run.py"})]), m1) is None
 
-    # 2nd failure: execute_code status=error -> triggers escalation to route `deep` (GLM-5.3)
+    # 2nd failure: execute_code status=error -> triggers escalation to option `deep` (GLM-5.3)
     m2 = [{"role": "tool", "tool_call_id": "p2", "content": json.dumps({"status": "error", "output": "Traceback (most recent call last):\nKeyError: 'x'"})}]
     h2 = observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("p2", "execute_code", {"code": "1/0"})]), m2)
-    assert h2 is not None and "route `deep`" in h2 and "GLM-5.3" in h2
+    assert h2 is not None and 'option: "deep"' in h2 and "GLM-5.3" in h2
 
     # Read-only grep mentioning Traceback must NOT count as a failure
     agent2 = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
@@ -152,3 +152,22 @@ def test_step_budget_checkin_nudges_once_for_fast_model():
     # Only nudges once
     m4 = [{"role": "tool", "tool_call_id": "s4", "content": json.dumps({"exit_code": 0, "output": "ok"})}]
     assert observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc("s4", "terminal", {"command": "echo hi"})]), m4) is None
+
+
+def test_delegate_task_option_deep_counts_toward_escalation_cap():
+    agent = SimpleNamespace(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", session_estimated_cost_usd=0.0)
+    guard = init_turn_guard(agent, config=_base_config())
+
+    # Model calls delegate_task with model_map's real schema: tasks=[{..., option: "deep"}]
+    md = [{"role": "tool", "tool_call_id": "d1", "content": json.dumps({"results": [{"status": "ok"}]})}]
+    observe_tool_round(
+        agent,
+        SimpleNamespace(tool_calls=[_tc("d1", "delegate_task", {"tasks": [{"goal": "design architecture", "option": "deep"}]})]),
+        md,
+    )
+    assert guard.deep_escalations_used == 1
+
+    # Subsequent failures must respect the per-turn cap (max_deep_escalations_per_turn=1)
+    for i in range(2):
+        mf = [{"role": "tool", "tool_call_id": f"f{i}", "content": json.dumps({"exit_code": 1, "output": "FAIL"})}]
+        assert observe_tool_round(agent, SimpleNamespace(tool_calls=[_tc(f"f{i}", "terminal", {"command": "pytest"})]), mf) is None

@@ -291,8 +291,16 @@ def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[s
                     guard.mutated_code_paths.append(target)
 
         elif name == "delegate_task":
-            route = str(args.get("route") or args.get("model_route") or "").strip().lower()
-            if route == "deep":
+            tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else []
+            used_deep = any(
+                isinstance(item, dict)
+                and str(item.get("option") or item.get("route") or "").strip().lower() == "deep"
+                for item in tasks
+            )
+            if not used_deep:
+                top_opt = str(args.get("option") or args.get("route") or args.get("model_route") or "").strip().lower()
+                used_deep = top_opt == "deep"
+            if used_deep:
                 guard.deep_escalations_used += 1
 
         elif name == "terminal":
@@ -333,7 +341,7 @@ def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[s
         hint = (
             "\n\n[AUTONOMY GUARD — SENIOR ESCALATION]\n"
             f"{kind} failed {failure_streak} times consecutively. "
-            "Stop blind retries: call `delegate_task` ONCE with route `deep` (GLM-5.3) for a concise "
+            "Stop blind retries: call `delegate_task` ONCE with `tasks: [{goal, context, option: \"deep\"}]` (GLM-5.3) for a concise "
             "1-shot root-cause diagnosis & fix plan (pass the exact failing output and touched file paths), "
             "then apply the fix yourself and re-verify. If blocked by missing user input/access, stop and ask the user."
         )
@@ -352,7 +360,7 @@ def observe_tool_round(agent: Any, assistant_message: Any, messages: list[dict[s
     ):
         guard.step_checkin_nudges_used += 1
         extra = (
-            " or call `delegate_task` ONCE with route `deep` (GLM-5.3) for a concise unblock plan"
+            " or call `delegate_task` ONCE with `tasks: [{goal, context, option: \"deep\"}]` (GLM-5.3) for a concise unblock plan"
             if guard.has_deep_route and guard.deep_escalations_used < guard.max_deep_escalations_per_turn
             else ""
         )
